@@ -9,12 +9,14 @@ Usage:
   sshvm --version  version
 
 Everything is stored encrypted (AES-256-GCM + scrypt) in ~/.sshvm/vault.json
-and unlocked with one master password when you start the app.
+and unlocked with one master password when you start the app. Imported key
+files are copied into ~/.sshvm/keys — saved VMs use the copies, so the
+original files can be moved or deleted.
 
 Keys inside the app:
-  ↑/↓ or j/k  select VM        Enter  connect now
+  ↑/↓  select VM               Enter  connect now
   n  add VM                    e      edit VM
-  d  delete VM                 i      install your SSH key on the VM
+  d  delete VM                 k      key manager (import / edit / delete)
   h  connection history        /      filter / search
   m  change master password    q      quit
 

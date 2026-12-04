@@ -3,7 +3,7 @@ import process from 'node:process';
 import fs from 'node:fs';
 import { Screen, Keys, C, pad, trunc, vwidth, clip } from './tui.js';
 import * as vault from './vault.js';
-import { connectSSH, pushKey, pubkeyCandidates, generateKey, expandTilde } from './connect.js';
+import { connectSSH, expandTilde } from './connect.js';
 
 const BULLET = '•';
 const DIV = (w) => C.gray + '─'.repeat(w) + C.reset;
@@ -59,14 +59,16 @@ export class App {
     this.masterPw = null;
     this.data = null;          // { hosts: [], history: [] }
 
-    this.view = 'pw';          // pw | list | form | history | confirm
+    this.view = 'pw';          // pw | list | form | keys | keyform | history | confirm
     this.pw = null;            // master-password prompt state
     this.sel = 0;
     this.filter = '';
     this.filterMode = false;
     this.form = null;
+    this.keyform = null;       // add / edit key form state
     this.confirmState = null;
     this.histSel = 0;
+    this.keySel = 0;           // selected row in the key manager
     this.msg = null;           // { text, color }
     this.suspended = false;
     this.connecting = false;
@@ -137,9 +139,9 @@ export class App {
     };
   }
 
-  confirmAsk(text, onYes) {
+  confirmAsk(text, onYes, opts = {}) {
     this.view = 'confirm';
-    this.confirmState = { text, onYes };
+    this.confirmState = { text, onYes, back: opts.back || 'list' };
     this.draw();
   }
 
@@ -171,6 +173,8 @@ export class App {
       case 'pw': this.onPwKey(k); break;
       case 'list': this.onListKey(k); break;
       case 'form': this.onFormKey(k); break;
+      case 'keys': this.onKeysKey(k); break;
+      case 'keyform': this.onKeyFormKey(k); break;
       case 'history': this.onHistoryKey(k); break;
       case 'confirm': this.onConfirmKey(k); break;
       default: this.draw();
@@ -245,6 +249,7 @@ export class App {
     try {
       this.data = vault.decrypt(blob, p.input);
       this.masterPw = p.input;
+      this.migrateKeys(); // copy legacy raw key paths into ~/.sshvm/keys
       this.view = 'list';
       this.pw = null;
       this.sel = 0;
@@ -300,11 +305,7 @@ export class App {
       else this.draw();
       return;
     }
-    if (ch === 'i') {
-      if (hosts.length) this.installKey(hosts[this.sel]);
-      else this.draw();
-      return;
-    }
+    if (ch === 'k') { this.view = 'keys'; this.keySel = 0; this.draw(); return; }
     if (ch === 'h') { this.view = 'history'; this.histSel = 0; this.draw(); return; }
     if (ch === '/') { this.filterMode = true; this.draw(); return; }
     if (ch === 'm') { this.setViewPw('create', { chpw: true }); this.draw(); return; }
@@ -315,6 +316,14 @@ export class App {
 
   openForm(mode, host) {
     const src = mode === 'edit' ? host : {};
+    const managed = this.data.keys || [];
+    // Key picker preselection: the VM's key if it still exists, otherwise the
+    // first managed key (add mode) / a typed path (legacy edit mode).
+    let keySel = managed.length ? managed[0].id : 'default';
+    if (mode === 'edit' && src.auth === 'key') {
+      if (src.keyId && managed.some((k) => k.id === src.keyId)) keySel = src.keyId;
+      else if (src.identityFile) keySel = 'new';
+    }
     this.form = {
       mode,
       editingId: mode === 'edit' ? host.id : null,
@@ -329,6 +338,7 @@ export class App {
         password: src.password || '',          // prefilled so bullets show real length
         passphrase: src.passphrase || '',       // for key auth (.pem passphrase etc.)
         identityFile: src.identityFile || '',
+        keySel,                                 // managed key id | 'new' | 'default'
         tags: (src.tags || []).join(', '),
         notes: src.notes || '',
       },
@@ -349,8 +359,13 @@ export class App {
       fields.push({ key: 'password', label: 'Password', type: 'secret', max: 128 });
     }
     if (f.v.auth === 'key') {
-      fields.push({ key: 'identityFile', label: 'Key file', type: 'text', max: 120, hint: 'e.g. ~/keys/aws.pem — blank = default keys' });
-      fields.push({ key: 'passphrase', label: 'Passphrase', type: 'secret', max: 128, hint: 'blank if none' });
+      fields.push({ key: 'keySel', label: 'Key', type: 'keypick' });
+      if (f.v.keySel === 'new') {
+        fields.push({ key: 'identityFile', label: 'Key file', type: 'text', max: 120, hint: 'e.g. ~/Downloads/aws.pem' });
+        fields.push({ key: 'passphrase', label: 'Passphrase', type: 'secret', max: 128, hint: 'blank if none' });
+      } else if (f.v.keySel === 'default') {
+        fields.push({ key: 'passphrase', label: 'Passphrase', type: 'secret', max: 128, hint: 'for ~/.ssh default keys' });
+      }
     }
     fields.push({ key: 'tags', label: 'Tags', type: 'text', max: 60, hint: 'comma separated' });
     fields.push({ key: 'notes', label: 'Notes', type: 'text', max: 96 });
@@ -373,6 +388,12 @@ export class App {
       const fld = fields[f.focus];
       if (fld.type === 'toggle') {
         f.v.auth = f.v.auth === 'password' ? 'key' : 'password';
+        f.focus = Math.min(f.focus, this.formFields().length - 1);
+        this.draw();
+        return;
+      }
+      if (fld.type === 'keypick') {
+        f.v.keySel = this.nextKeyOption(f.v.keySel);
         f.focus = Math.min(f.focus, this.formFields().length - 1);
         this.draw();
         return;
@@ -435,19 +456,40 @@ export class App {
     if (v.auth === 'password' && !v.password) {
       return this.formErr('Password is required for password auth (or switch Auth to key).');
     }
-    const keyPath = v.auth === 'key' ? v.identityFile.trim() : '';
-    if (keyPath) {
-      let st;
-      try {
-        st = fs.statSync(expandTilde(keyPath));
-      } catch {
-        return this.formErr(`Key file not found: ${keyPath}`);
+    if (!Array.isArray(this.data.keys)) this.data.keys = [];
+
+    // Resolve which key this VM will use. 'new' imports (copies) the given
+    // file into ~/.sshvm/keys; a managed key is reused as-is — either way the
+    // VM ends up pointing at sshvm's private copy, never the original path.
+    let keyRec = null;
+    let importedKey = null;
+    if (v.auth === 'key' && v.keySel === 'new') {
+      const raw = v.identityFile.trim();
+      if (!raw) return this.formErr('Key file is required — or pick a managed key (Enter cycles).');
+      const r = this.resolvePrivateKey(raw);
+      if (r.error) return this.formErr(r.error);
+      keyRec = this.findKeyByOrigin(r.path);
+      if (keyRec && v.passphrase) {
+        keyRec.passphrase = v.passphrase;
+        for (const h of this.data.hosts) {
+          if (h.keyId === keyRec.id) h.passphrase = keyRec.passphrase;
+        }
       }
-      if (!st.isFile()) return this.formErr(`Not a regular file: ${keyPath}`);
-      if (st.mode & 0o077) {
-        // ssh refuses world/group-readable keys (classic .pem-from-download problem)
-        return this.formErr(`Key file is too open — ssh will refuse it. Run: chmod 600 ${keyPath}`);
+      if (!keyRec) {
+        try {
+          keyRec = vault.importKeyFile(r.path, {
+            name: vault.suggestKeyName(this.data.keys, r.path),
+            passphrase: v.passphrase,
+          });
+        } catch (e) {
+          return this.formErr(e.message);
+        }
+        this.data.keys.push(keyRec);
+        importedKey = keyRec;
       }
+    } else if (v.auth === 'key' && v.keySel !== 'default') {
+      keyRec = this.data.keys.find((k) => k.id === v.keySel);
+      if (!keyRec) return this.formErr('That key no longer exists — press Enter on the Key field to pick another.');
     }
     const dup = this.data.hosts.find((h) => h.alias === alias && h.id !== f.editingId);
     if (dup) return this.formErr(`Alias "${alias}" already exists — pick another.`);
@@ -467,8 +509,22 @@ export class App {
     rec.user = user;
     rec.auth = v.auth;
     rec.password = v.auth === 'password' ? v.password : '';
-    rec.passphrase = v.auth === 'key' ? v.passphrase : '';
-    rec.identityFile = keyPath;
+    if (v.auth === 'key') {
+      if (keyRec) {
+        // always point at sshvm's private copy — the original path may disappear
+        rec.keyId = keyRec.id;
+        rec.identityFile = keyRec.file;
+        rec.passphrase = keyRec.passphrase || '';
+      } else {
+        rec.keyId = null;              // default ~/.ssh keys
+        rec.identityFile = '';
+        rec.passphrase = v.passphrase;
+      }
+    } else {
+      rec.keyId = null;
+      rec.identityFile = '';
+      rec.passphrase = '';
+    }
     rec.tags = v.tags.split(',').map((s) => s.trim()).filter(Boolean);
     rec.notes = v.notes.trim();
 
@@ -476,6 +532,10 @@ export class App {
       vault.save(this.data, this.masterPw);
     } catch (e) {
       if (f.mode === 'add') this.data.hosts = this.data.hosts.filter((h) => h !== rec);
+      if (importedKey) {
+        this.data.keys = this.data.keys.filter((k) => k !== importedKey);
+        try { fs.rmSync(importedKey.file, { force: true }); } catch { /* ignore */ }
+      }
       return this.formErr(`Cannot write vault: ${e.message}`);
     }
 
@@ -485,7 +545,8 @@ export class App {
     const vis = this.visibleHosts();
     const idx = vis.findIndex((h) => h.id === rec.id);
     this.sel = idx >= 0 ? idx : Math.min(this.sel, Math.max(0, vis.length - 1));
-    this.setMsg(f.mode === 'add' ? `Added "${alias}". Press Enter to connect.` : `Saved "${alias}".`);
+    const base = f.mode === 'add' ? `Added "${alias}". Press Enter to connect.` : `Saved "${alias}".`;
+    this.setMsg(importedKey ? `${base} Key copied into ${vault.keysDirPath()}.` : base);
     this.draw();
   }
 
@@ -504,10 +565,11 @@ export class App {
   }
 
   onConfirmKey(k) {
-    const fn = this.confirmState && this.confirmState.onYes;
+    const cs = this.confirmState;
+    const fn = cs && cs.onYes;
     const ch = k.ch ? k.ch.toLowerCase() : null;
     this.confirmState = null;
-    this.view = 'list';
+    this.view = (cs && cs.back) || 'list';
     if (ch === 'y' && fn) {
       const r = fn();
       if (r && typeof r.then === 'function') {
@@ -540,10 +602,19 @@ export class App {
     this.draw();
   }
 
-  // ---------- connect & key install ----------------------------------------
+  // ---------- connect --------------------------------------------------------
 
   async connect(host) {
     if (this.connecting) return;
+    // Key auth: always use sshvm's copy of the key, so a moved/deleted
+    // original file can never break a saved VM.
+    if (host.auth === 'key' && host.keyId) {
+      const k = (this.data.keys || []).find((x) => x.id === host.keyId);
+      if (k) {
+        host.identityFile = k.file;
+        host.passphrase = k.passphrase || '';
+      }
+    }
     this.connecting = true;
     this.suspendTui();
     process.stdout.write(
@@ -591,65 +662,263 @@ export class App {
     this.draw();
   }
 
-  installKey(host) {
-    if (this.connecting) return;
-    if (host.auth !== 'password') {
-      this.setMsg(`"${host.alias}" already uses key auth.`, C.yellow);
-      this.draw();
-      return;
-    }
-    if (!host.password) {
-      this.setMsg(`"${host.alias}" has no stored password — press e to add one first.`, C.red);
-      this.draw();
-      return;
-    }
-    const pubs = pubkeyCandidates();
-    if (pubs.length) {
-      this.pushKeyNow(host, pubs[0]);
-      return;
-    }
-    this.confirmAsk('No SSH key found on this Mac. Generate a new one at ~/.ssh/id_ed25519?', () => {
-      this.suspendTui();
-      const pub = generateKey();
-      this.resumeTui();
-      if (!pub) {
-        this.setMsg('Key generation failed or was declined.', C.red);
-        this.draw();
-        return;
+  // ---------- key manager ----------------------------------------------------
+
+  // Expand a typed path; if it points at a .pub file, use the private key
+  // next to it (ssh -i needs the private one).
+  resolvePrivateKey(raw) {
+    const p = expandTilde(String(raw).trim());
+    if (p.toLowerCase().endsWith('.pub')) {
+      const priv = p.slice(0, -4);
+      let st = null;
+      try { st = fs.statSync(priv); } catch { st = null; }
+      if (!st || !st.isFile()) {
+        return { error: `"${raw}" is a public key — point at the private key file instead.` };
       }
-      this.pushKeyNow(host, pub);
-    });
+      return { path: priv };
+    }
+    return { path: p };
   }
 
-  async pushKeyNow(host, pubPath) {
-    this.suspendTui();
-    process.stdout.write(
-      `\r\n${C.cyan}${C.bold}→ installing ${pubPath} on ${host.user}@${host.host}…${C.reset}\r\n\r\n`
-    );
-    let r;
-    try {
-      r = await pushKey(host, pubPath);
-    } catch (e) {
-      r = { code: 1, error: e };
+  findKeyByOrigin(expandedPath) {
+    return (this.data.keys || []).find((k) => k.origin === expandedPath);
+  }
+
+  // Options for the VM form's Key field: managed keys + type-a-new-path +
+  // default ~/.ssh keys.
+  keyOptions() {
+    const opts = (this.data.keys || []).map((k) => ({ id: k.id, label: k.name }));
+    opts.push({ id: 'new', label: 'new: from file path' });
+    opts.push({ id: 'default', label: 'default ~/.ssh keys' });
+    return opts;
+  }
+
+  keyOptionLabel(id) {
+    const o = this.keyOptions().find((x) => x.id === id);
+    return o ? o.label : '?';
+  }
+
+  nextKeyOption(id) {
+    const opts = this.keyOptions();
+    const i = opts.findIndex((x) => x.id === id);
+    return opts[(i + 1 + opts.length) % opts.length].id;
+  }
+
+  onKeysKey(k) {
+    const keys = this.data.keys || [];
+    const ch = k.ch ? k.ch.toLowerCase() : null;
+    if (k.name === 'escape' || ch === 'q' || ch === 'k') { this.view = 'list'; this.draw(); return; }
+    if (k.name === 'up') { this.keySel = Math.max(0, this.keySel - 1); this.draw(); return; }
+    if (k.name === 'down') { this.keySel = Math.min(Math.max(0, keys.length - 1), this.keySel + 1); this.draw(); return; }
+    if (ch === 'n') { this.openKeyForm('add'); this.draw(); return; }
+    if (ch === 'e') {
+      if (keys.length) this.openKeyForm('edit', keys[this.keySel]);
+      this.draw();
+      return;
     }
-    this.resumeTui();
-    if (r.code === 0) {
-      const keyFile = pubPath.replace(/\.pub$/, '');
-      this.setMsg(`Key installed on "${host.alias}".`, C.green);
-      this.confirmAsk(`Switch "${host.alias}" to key auth (${keyFile}) now?`, () => {
-        host.auth = 'key';
-        host.identityFile = keyFile;
-        host.password = '';
-        try { vault.save(this.data, this.masterPw); } catch { /* ignore */ }
-        this.setMsg(`"${host.alias}" now uses key auth — no password needed ever again.`, C.green);
-        this.draw();
-      });
-    } else if (r.error) {
-      this.setMsg(`Key install failed: ${r.error.message}`, C.red);
-    } else {
-      this.setMsg(`Key install failed (exit ${r.code}) — check the stored password / host.`, C.red);
+    if (ch === 'd' || k.name === 'delete') {
+      if (keys.length) this.confirmDeleteKey(keys[this.keySel]);
+      else this.draw();
+      return;
     }
     this.draw();
+  }
+
+  openKeyForm(mode, key) {
+    this.keyform = {
+      mode,
+      editingId: mode === 'edit' ? key.id : null,
+      file: mode === 'edit' ? key.file : '',
+      origin: mode === 'edit' ? (key.origin || '') : '',
+      focus: 0,
+      error: null,
+      v: {
+        name: key ? key.name : '',
+        identityFile: '',
+        passphrase: key ? (key.passphrase || '') : '',
+      },
+    };
+    this.view = 'keyform';
+  }
+
+  keyFormFields() {
+    const fields = [
+      { key: 'name', label: 'Name', type: 'text', max: 24, hint: 'short name, e.g. aws-prod' },
+    ];
+    if (this.keyform.mode === 'add') {
+      fields.push({ key: 'identityFile', label: 'Key file', type: 'text', max: 120, hint: 'path to private key, e.g. ~/Downloads/aws.pem' });
+    }
+    fields.push({ key: 'passphrase', label: 'Passphrase', type: 'secret', max: 128, hint: 'blank if none' });
+    return fields;
+  }
+
+  onKeyFormKey(k) {
+    const f = this.keyform;
+    const fields = this.keyFormFields();
+    const n = fields.length;
+    const total = n + 2; // + Save + Cancel buttons
+
+    if (k.name === 'escape') { this.view = 'keys'; this.keyform = null; this.draw(); return; }
+    if (k.name === 'up') { f.focus = (f.focus - 1 + total) % total; f.error = null; this.draw(); return; }
+    if (k.name === 'down' || k.name === 'tab') { f.focus = (f.focus + 1) % total; f.error = null; this.draw(); return; }
+    if (k.name === 'enter') {
+      if (f.focus === n) { this.keySave(); return; }
+      if (f.focus === n + 1) { this.view = 'keys'; this.keyform = null; this.draw(); return; }
+      f.focus = (f.focus + 1) % total;
+      this.draw();
+      return;
+    }
+    if (k.name === 'backspace' || k.name === 'delete') {
+      const fld = fields[f.focus];
+      if (fld && f.focus < n) {
+        const cur = String(f.v[fld.key] ?? '');
+        f.v[fld.key] = k.name === 'delete' ? '' : cur.slice(0, -1);
+      }
+      this.draw();
+      return;
+    }
+    if (k.name === 'ctrl-u') {
+      const fld = fields[f.focus];
+      if (fld && f.focus < n) f.v[fld.key] = '';
+      this.draw();
+      return;
+    }
+    if (k.ch) {
+      const fld = fields[f.focus];
+      if (fld && f.focus < n) {
+        const cur = String(f.v[fld.key] ?? '');
+        if (cur.length < (fld.max ?? 100)) f.v[fld.key] = cur + k.ch;
+      }
+      this.draw();
+      return;
+    }
+    this.draw();
+  }
+
+  keyFormErr(text) {
+    this.keyform.error = text;
+    this.draw();
+  }
+
+  keySave() {
+    const f = this.keyform;
+    const v = f.v;
+    const mode = f.mode;
+    const name = v.name.trim();
+    if (!name) return this.keyFormErr('Name is required.');
+    if (!Array.isArray(this.data.keys)) this.data.keys = [];
+    const dupName = this.data.keys.some((k) => k.name === name && k.id !== f.editingId);
+    if (dupName) return this.keyFormErr(`Key name "${name}" already exists — pick another.`);
+
+    if (mode === 'edit') {
+      const rec = this.data.keys.find((k) => k.id === f.editingId);
+      if (!rec) { this.view = 'keys'; this.keyform = null; this.draw(); return; }
+      rec.name = name;
+      rec.passphrase = v.passphrase;
+      for (const h of this.data.hosts) {
+        if (h.keyId === rec.id) h.passphrase = rec.passphrase; // keep VM copies in sync
+      }
+      try { vault.save(this.data, this.masterPw); } catch (e) {
+        return this.keyFormErr(`Cannot write vault: ${e.message}`);
+      }
+      this.afterKeySave(mode, rec);
+      return;
+    }
+
+    // add: copy the file into ~/.sshvm/keys
+    const raw = v.identityFile.trim();
+    if (!raw) return this.keyFormErr('Key file is required.');
+    const r = this.resolvePrivateKey(raw);
+    if (r.error) return this.keyFormErr(r.error);
+    const existing = this.findKeyByOrigin(r.path);
+    if (existing) return this.keyFormErr(`Already imported as "${existing.name}" — edit that key instead.`);
+    let rec;
+    try {
+      rec = vault.importKeyFile(r.path, { name, passphrase: v.passphrase });
+    } catch (e) {
+      return this.keyFormErr(e.message);
+    }
+    this.data.keys.push(rec);
+    try { vault.save(this.data, this.masterPw); } catch (e) {
+      this.data.keys = this.data.keys.filter((k) => k !== rec);
+      try { fs.rmSync(rec.file, { force: true }); } catch { /* ignore */ }
+      return this.keyFormErr(`Cannot write vault: ${e.message}`);
+    }
+    this.afterKeySave(mode, rec);
+  }
+
+  afterKeySave(mode, rec) {
+    this.view = 'keys';
+    this.keyform = null;
+    const idx = (this.data.keys || []).findIndex((k) => k.id === rec.id);
+    this.keySel = idx >= 0 ? idx : 0;
+    this.setMsg(mode === 'add'
+      ? `Imported "${rec.name}" — VMs use the copy in ${vault.keysDirPath()}, so the original can be moved or deleted.`
+      : `Saved key "${rec.name}".`);
+    this.draw();
+  }
+
+  confirmDeleteKey(key) {
+    const users = this.data.hosts.filter((h) => h.keyId === key.id);
+    if (users.length) {
+      this.setMsg(`"${key.name}" is used by ${users.map((h) => h.alias).join(', ')} — edit those VMs to another key first.`, C.red);
+      this.draw();
+      return;
+    }
+    this.confirmAsk(
+      `Delete key "${key.name}"? The private copy at ${key.file} is removed — the original file is untouched.`,
+      () => {
+        this.data.keys = (this.data.keys || []).filter((k) => k.id !== key.id);
+        try { fs.rmSync(key.file, { force: true }); } catch { /* ignore */ }
+        try { vault.save(this.data, this.masterPw); } catch { /* ignore */ }
+        this.keySel = Math.min(this.keySel, Math.max(0, (this.data.keys || []).length - 1));
+        this.setMsg(`Deleted key "${key.name}".`, C.yellow);
+      },
+      { back: 'keys' }
+    );
+  }
+
+  // One-time upgrade: hosts saved before the key manager existed store a raw
+  // key path (e.g. ~/Downloads/aws.pem). Copy each such file into ~/.sshvm/keys
+  // and point the host at the copy, so connecting no longer depends on the
+  // original file existing.
+  migrateKeys() {
+    if (!this.data || !Array.isArray(this.data.hosts)) return;
+    if (!Array.isArray(this.data.keys)) this.data.keys = [];
+    let imported = 0;
+    let changed = false;
+    const failed = [];
+    for (const h of this.data.hosts) {
+      if (h.auth !== 'key' || h.keyId || !h.identityFile) continue;
+      const r = this.resolvePrivateKey(h.identityFile);
+      if (r.error) { failed.push(`${h.alias}: ${r.error}`); continue; }
+      let k = this.findKeyByOrigin(r.path);
+      if (!k) {
+        try {
+          k = vault.importKeyFile(r.path, {
+            name: vault.suggestKeyName(this.data.keys, r.path),
+            passphrase: h.passphrase || '',
+          });
+          this.data.keys.push(k);
+          imported += 1;
+        } catch (e) {
+          failed.push(`${h.alias}: ${e.message}`);
+          continue;
+        }
+      }
+      h.keyId = k.id;
+      h.identityFile = k.file;
+      h.passphrase = k.passphrase || '';
+      changed = true;
+    }
+    if (changed) {
+      try { vault.save(this.data, this.masterPw); } catch { /* saved on next change */ }
+    }
+    if (failed.length) {
+      this.setMsg(`Could not copy ${failed.length} saved key file${failed.length === 1 ? '' : 's'}: ${failed[0]}${failed.length > 1 ? ' …' : ''}`, C.yellow);
+    } else if (imported) {
+      this.setMsg(`Copied ${imported} key file${imported === 1 ? '' : 's'} into ${vault.keysDirPath()} — VMs no longer depend on the original paths.`, C.green);
+    }
   }
 
   // ---------- rendering ------------------------------------------------------
@@ -661,6 +930,8 @@ export class App {
       case 'pw': this.drawPw(L); break;
       case 'list': this.drawList(L); break;
       case 'form': this.drawForm(L); break;
+      case 'keys': this.drawKeys(L); break;
+      case 'keyform': this.drawKeyForm(L); break;
       case 'history': this.drawHistory(L); break;
       case 'confirm': this.drawConfirm(L); break;
     }
@@ -758,7 +1029,7 @@ export class App {
     } else if (this.filter) {
       L.push(`  ${C.dim}filter "${this.filter}" · Esc clear · / edit${C.reset}`);
     } else {
-      L.push(`  ${C.dim}↑↓ select · Enter connect · n new · e edit · d delete · i install-key · h history${C.reset}`);
+      L.push(`  ${C.dim}↑↓ select · Enter connect · n new · e edit · d delete · k keys · h history${C.reset}`);
     }
     L.push(`  ${C.dim}/ filter · m master-pw · q quit${C.reset}`);
     if (this.msg) L.push('  ' + this.msg.color + clip(this.msg.text, w - 3) + C.reset);
@@ -772,27 +1043,7 @@ export class App {
     L.push(this.titleBar(f.mode === 'add' ? 'Add VM' : `Edit "${f.v.alias || '?'}"`, 'Esc cancel'));
     L.push(DIV(w));
     L.push('');
-    fields.forEach((fl, i) => {
-      const active = i === f.focus;
-      const raw = String(f.v[fl.key] ?? '');
-      const lab = (active ? C.bold + C.cyan : C.gray) + pad(fl.label + ':', 13) + C.reset;
-      let val;
-      if (fl.type === 'secret') {
-        val = raw ? C.cyan + BULLET.repeat(Math.min(raw.length, 24)) + C.reset : '';
-      } else if (fl.type === 'toggle') {
-        val = active ? C.bold + `(${raw})` + C.reset : `(${raw})`;
-      } else {
-        val = raw;
-      }
-      const cur = active && fl.type !== 'toggle' ? C.rev + ' ' + C.reset : '';
-      let extra = '';
-      if (fl.type === 'toggle' && active) {
-        extra = ` ${C.dim}Enter toggles${C.reset}`;
-      } else if (fl.hint && !raw) {
-        extra = ` ${C.gray}${fl.hint}${C.reset}`;
-      }
-      L.push('  ' + lab + val + cur + extra);
-    });
+    fields.forEach((fl, i) => L.push(this.fieldRow(f, fl, i)));
     L.push('');
     const b1 = f.focus === n ? C.rev + C.bold : C.gray;
     const b2 = f.focus === n + 1 ? C.rev + C.bold : C.gray;
@@ -800,6 +1051,102 @@ export class App {
     if (f.error) L.push('  ' + C.red + clip(f.error, w - 3) + C.reset);
     L.push('');
     L.push(`  ${C.dim}↑↓/Tab move · type to edit · Enter next/toggle/confirm · Esc cancel${C.reset}`);
+    if (this.msg) L.push('  ' + this.msg.color + clip(this.msg.text, w - 3) + C.reset);
+  }
+
+  // One input row, shared by the VM form and the key form.
+  fieldRow(f, fl, i) {
+    const active = i === f.focus;
+    const raw = String(f.v[fl.key] ?? '');
+    const lab = (active ? C.bold + C.cyan : C.gray) + pad(fl.label + ':', 13) + C.reset;
+    let val;
+    if (fl.type === 'secret') {
+      val = raw ? C.cyan + BULLET.repeat(Math.min(raw.length, 24)) + C.reset : '';
+    } else if (fl.type === 'toggle') {
+      val = active ? C.bold + `(${raw})` + C.reset : `(${raw})`;
+    } else if (fl.type === 'keypick') {
+      const label = this.keyOptionLabel(raw);
+      val = active ? C.bold + `(${label})` + C.reset : `(${label})`;
+    } else {
+      val = raw;
+    }
+    const cur = active && fl.type !== 'toggle' && fl.type !== 'keypick' ? C.rev + ' ' + C.reset : '';
+    let extra = '';
+    if (fl.type === 'toggle' && active) {
+      extra = ` ${C.dim}Enter toggles${C.reset}`;
+    } else if (fl.type === 'keypick' && active) {
+      extra = ` ${C.dim}Enter cycles${C.reset}`;
+    } else if (fl.hint && !raw) {
+      extra = ` ${C.gray}${fl.hint}${C.reset}`;
+    }
+    return '  ' + lab + val + cur + extra;
+  }
+
+  drawKeys(L) {
+    const w = this.screen.width;
+    const keys = this.data.keys || [];
+    const total = keys.length;
+    L.push(this.titleBar('Key manager', `${total} key${total === 1 ? '' : 's'}`));
+    L.push(DIV(w));
+    L.push('');
+    if (!total) {
+      L.push(`  ${C.dim}No keys yet — press ${C.reset}${C.bold}n${C.reset}${C.dim} to import a key file.${C.reset}`);
+      L.push(`  ${C.dim}Imported keys are copied into ${vault.keysDirPath()} (600), so saved${C.reset}`);
+      L.push(`  ${C.dim}VMs keep working even if the original file is moved or deleted.${C.reset}`);
+      L.push('');
+    } else {
+      L.push('  ' + C.gray + pad('KEY', 18) + pad('FROM', 30) + pad('USED', 8) + 'ADDED' + C.reset);
+      const area = Math.max(3, this.screen.height - 11);
+      let start = 0;
+      if (total > area) {
+        start = Math.min(Math.max(0, this.keySel - (area >> 1)), total - area);
+      }
+      if (start > 0) L.push(`  ${C.dim}··· ${start} more above${C.reset}`);
+      for (let i = start; i < Math.min(total, start + area); i++) {
+        const k = keys[i];
+        const name = pad(trunc(k.name || '?', 16), 17);
+        const from = pad(trunc(k.origin || k.file, 28), 29);
+        const used = pad(`${this.data.hosts.filter((h) => h.keyId === k.id).length}×`, 7);
+        const added = fmtAgo(k.createdAt);
+        const marker = i === this.keySel ? C.cyan + '▸' + C.reset : ' ';
+        let line = ' ' + marker + name + from + used + ' ' + added;
+        if (i === this.keySel) line = C.rev + line + C.reset;
+        L.push(line);
+      }
+      if (start + area < total) {
+        L.push(`  ${C.dim}··· ${total - start - area} more below${C.reset}`);
+      }
+      L.push('');
+    }
+    L.push(DIV(w));
+    L.push(`  ${C.dim}↑↓ select · n add · e edit · d delete · Esc back${C.reset}`);
+    if (this.msg) L.push('  ' + this.msg.color + clip(this.msg.text, w - 3) + C.reset);
+  }
+
+  drawKeyForm(L) {
+    const w = this.screen.width;
+    const f = this.keyform;
+    const fields = this.keyFormFields();
+    const n = fields.length;
+    L.push(this.titleBar(f.mode === 'add' ? 'Import key' : `Edit key "${f.v.name || '?'}"`, 'Esc cancel'));
+    L.push(DIV(w));
+    L.push('');
+    if (f.mode === 'edit') {
+      L.push(`  ${C.gray}copy:${C.reset} ${clip(f.file, w - 10)}`);
+      L.push(`  ${C.gray}from:${C.reset} ${clip(f.origin, w - 10)}`);
+    } else {
+      L.push(`  ${C.dim}The key file is copied into ${vault.keysDirPath()} (600);${C.reset}`);
+      L.push(`  ${C.dim}VMs connect with the copy, so the original can move or vanish.${C.reset}`);
+    }
+    L.push('');
+    fields.forEach((fl, i) => L.push(this.fieldRow(f, fl, i)));
+    L.push('');
+    const b1 = f.focus === n ? C.rev + C.bold : C.gray;
+    const b2 = f.focus === n + 1 ? C.rev + C.bold : C.gray;
+    L.push('  ' + b1 + '[ Save ]' + C.reset + '   ' + b2 + '[ Cancel ]' + C.reset);
+    if (f.error) L.push('  ' + C.red + clip(f.error, w - 3) + C.reset);
+    L.push('');
+    L.push(`  ${C.dim}↑↓/Tab move · type to edit · Enter next/confirm · Esc cancel${C.reset}`);
     if (this.msg) L.push('  ' + this.msg.color + clip(this.msg.text, w - 3) + C.reset);
   }
 

@@ -1,7 +1,7 @@
 {
   "name": "sshvm",
   "version": "1.0.0",
-  "description": "Terminal SSH & VM manager: pick a saved VM and connect instantly — encrypted vault, connection history, one-press SSH-key install.",
+  "description": "Terminal SSH & VM manager: pick a saved VM and connect instantly — encrypted vault, separate key management with local key copies, connection history.",
   "bin": {
     "sshvm": "bin/sshvm.js"
   },
